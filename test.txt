@@ -1,0 +1,379 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io'; // ✅ added
+import 'package:flutter/material.dart';
+import 'package:nearby_connections/nearby_connections.dart';
+import 'package:uuid/uuid.dart';
+import 'package:http/http.dart' as http;
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:permission_handler/permission_handler.dart';
+import '../models/sos_message.dart';
+
+const Strategy strategy = Strategy.P2P_CLUSTER;
+
+class SosScreen extends StatefulWidget {
+  const SosScreen({Key? key}) : super(key: key);
+
+  @override
+  State<SosScreen> createState() => _SosScreenState();
+}
+
+class _SosScreenState extends State<SosScreen> {
+  late final String myId;
+
+  final Set<String> seenMessages = {};
+  final Map<String, ConnectionInfo> connected = {};
+  final Set<String> requestedConnections = {};
+  final Set<String> connectingNow = {};
+
+  // Lifecycle guards
+  bool _isAdvertising = false;
+  bool _isDiscovering = false;
+  Timer? _advTimer;
+
+  // Last outbound (SOS or ACK) – sent to any newly connected peer
+  String? _pendingJson; // utf8 JSON of last message we want the mesh to carry
+
+  @override
+  void initState() {
+    super.initState();
+    myId = "Device-${DateTime.now().millisecondsSinceEpoch}";
+    _requestPermissionsAndStart();
+  }
+
+  @override
+  void dispose() {
+    _advTimer?.cancel();
+    try {
+      Nearby().stopAdvertising();
+    } catch (_) {}
+    try {
+      Nearby().stopDiscovery();
+    } catch (_) {}
+    super.dispose();
+  }
+
+  Future<void> _requestPermissionsAndStart() async {
+    final statuses =
+        await [
+          Permission.location,
+          Permission.bluetoothScan,
+          Permission.bluetoothConnect,
+          Permission.bluetoothAdvertise,
+          Permission.nearbyWifiDevices,
+        ].request();
+
+    final allGranted = statuses.values.every((s) => s.isGranted);
+    if (!allGranted) {
+      debugPrint("[$myId] ❌ Permissions denied, cannot start Nearby.");
+      return;
+    }
+
+    await _startDiscovery();
+  }
+
+  Future<void> _startDiscovery() async {
+    if (_isDiscovering) return;
+    _isDiscovering = true;
+
+    try {
+      await Nearby().startDiscovery(
+        myId,
+        strategy,
+        onEndpointFound: (id, name, serviceId) async {
+          // Don’t request again if connected, connecting, or already requested
+          if (connected.containsKey(id) ||
+              requestedConnections.contains(id) ||
+              connectingNow.contains(id)) {
+            return;
+          }
+
+          requestedConnections.add(id);
+          connectingNow.add(id);
+
+          debugPrint("[$myId] 🔎 Found $id ($name), requesting connection...");
+          try {
+            await Nearby().requestConnection(
+              myId,
+              id,
+              onConnectionInitiated: _onConnInit,
+              onConnectionResult: (eid, status) {
+                debugPrint("[$myId] Connection result with $eid => $status");
+                connectingNow.remove(eid);
+
+                switch (status) {
+                  case Status.CONNECTED:
+                    // all good
+                    break;
+                  case Status.REJECTED:
+                  case Status.ERROR:
+                    requestedConnections.remove(eid);
+                    connected.remove(eid);
+                    break;
+                }
+              },
+              onDisconnected: (eid) {
+                debugPrint("[$myId] 🔌 Disconnected from $eid");
+                connected.remove(eid);
+                requestedConnections.remove(eid);
+                connectingNow.remove(eid);
+                setState(() {});
+              },
+            );
+          } catch (e) {
+            // Commonly: STATUS_ALREADY_CONNECTED_TO_ENDPOINT
+            debugPrint("[$myId] requestConnection error for $id: $e");
+            connectingNow.remove(id);
+            requestedConnections.remove(id);
+          }
+        },
+        onEndpointLost: (id) {
+          debugPrint("[$myId] Lost endpoint $id");
+          connected.remove(id);
+          requestedConnections.remove(id);
+          connectingNow.remove(id);
+          setState(() {});
+        },
+      );
+    } catch (e) {
+      debugPrint("[$myId] Discovery error: $e");
+    }
+  }
+
+  Future<void> _startAdvertisingTemporary(SOSMessage msg) async {
+    // Ensure a clean advertising session
+    await _stopAdvertisingIfAny();
+
+    _pendingJson = jsonEncode(msg.toJson());
+
+    try {
+      _isAdvertising = true;
+      await Nearby().startAdvertising(
+        myId,
+        strategy,
+        onConnectionInitiated: _onConnInit,
+        onConnectionResult: (id, status) {
+          debugPrint(
+            "[$myId] Advertising connection result with $id => $status",
+          );
+        },
+        onDisconnected: (id) {
+          connected.remove(id);
+          setState(() {});
+        },
+      );
+
+      debugPrint("[$myId] 📢 Started advertising SOS ${msg.id}");
+
+      // Also push immediately to existing connections
+      _forwardPendingToAll();
+
+      // Stop advertising after 20s
+      _advTimer?.cancel();
+      _advTimer = Timer(const Duration(seconds: 20), () async {
+        await _stopAdvertisingIfAny();
+        debugPrint("[$myId] 📴 Stopped advertising SOS ${msg.id}");
+      });
+    } catch (e) {
+      // Commonly: STATUS_ALREADY_ADVERTISING
+      debugPrint("[$myId] Advertising error: $e");
+      await _stopAdvertisingIfAny();
+    }
+  }
+
+  Future<void> _stopAdvertisingIfAny() async {
+    if (_isAdvertising) {
+      try {
+        await Nearby().stopAdvertising();
+      } catch (_) {}
+      _advTimer?.cancel();
+      _isAdvertising = false;
+    }
+  }
+
+  void _onConnInit(String id, ConnectionInfo info) {
+    debugPrint(
+      "[$myId] 🔗 Connection initiated with $id (${info.endpointName})",
+    );
+    Nearby().acceptConnection(
+      id,
+      onPayLoadRecieved: (endpointId, payload) {
+        if (payload.type == PayloadType.BYTES) {
+          try {
+            final msg = SOSMessage.fromJson(utf8.decode(payload.bytes!));
+            debugPrint(
+              "[$myId] 📥 Received ${msg.ack ? "ACK" : "SOS"} ${msg.id} from $endpointId",
+            );
+            _handleMessage(endpointId, msg);
+          } catch (e) {
+            debugPrint(
+              "[$myId] ⚠️ Failed to parse payload from $endpointId: $e",
+            );
+          }
+        }
+      },
+    );
+
+    connected[id] = info;
+    setState(() {});
+
+    // If we have something pending to broadcast, push it immediately to this peer
+    if (_pendingJson != null) {
+      final data = utf8.encode(_pendingJson!);
+      Nearby().sendBytesPayload(id, data);
+      debugPrint("[$myId] 🚀 Sent pending to newly connected $id");
+    }
+  }
+
+  Future<void> _handleMessage(String endpointId, SOSMessage msg) async {
+    // De-dup
+    if (seenMessages.contains(msg.id)) {
+      debugPrint(
+        "[$myId] 🔁 Ignored duplicate ${msg.ack ? "ACK" : "SOS"} ${msg.id}",
+      );
+      return;
+    }
+    seenMessages.add(msg.id);
+
+    if (msg.ack) {
+      debugPrint("[$myId] ✅ Received ACK ${msg.id}");
+      // forward ACK so it can reach the origin via mesh
+      _pendingJson = jsonEncode(msg.toJson());
+      _forwardPendingToAll(excludeId: endpointId); // avoid echoing right back
+      return;
+    }
+
+    debugPrint("[$myId] Processing SOS ${msg.id} (TTL=${msg.ttl})");
+
+    // ✅ robust reachability + fallback
+    bool uploaded = false;
+    if (await _hasInternet()) {
+      uploaded = await _uploadSOS(msg);
+    }
+
+    if (uploaded) {
+      final ack = msg.copyWith(ack: true);
+      _pendingJson = jsonEncode(ack.toJson());
+      _forwardPendingToAll(); // <-- no excludeId so the original sender gets it
+      return;
+    } else if (msg.ttl > 0) {
+      debugPrint(
+        "[$myId] 🚫 No internet or upload failed — rebroadcasting SOS ${msg.id}",
+      );
+      final fwd = msg.copyWith(ttl: msg.ttl - 1);
+      _pendingJson = jsonEncode(fwd.toJson());
+      _forwardPendingToAll(excludeId: endpointId);
+      await _startAdvertisingTemporary(fwd);
+    } else {
+      debugPrint("[$myId] ❌ Dropped SOS ${msg.id} (TTL expired)");
+    }
+  }
+
+  void _forwardPendingToAll({String? excludeId}) {
+    if (_pendingJson == null) return;
+    final data = utf8.encode(_pendingJson!);
+    for (final entry in connected.entries) {
+      if (entry.key == excludeId) continue;
+      Nearby().sendBytesPayload(entry.key, data);
+      debugPrint("[$myId] ➡️ Forwarded pending to ${entry.key}");
+    }
+  }
+
+  // ✅ return bool + timeout, never throw
+  Future<bool> _uploadSOS(SOSMessage msg) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse("https://381a82c2494b.ngrok-free.app/api/sos"),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(msg.toJson()),
+          )
+          .timeout(const Duration(seconds: 4));
+
+      final ok = res.statusCode >= 200 && res.statusCode < 300;
+      if (!ok) {
+        debugPrint("[$myId] ❌ SOS upload HTTP ${res.statusCode}");
+      } else {
+        debugPrint("[$myId] ✅ Uploaded SOS ${msg.id}");
+      }
+      return ok;
+    } catch (e) {
+      debugPrint("[$myId] ❌ SOS upload error: $e");
+      return false;
+    }
+  }
+
+  // ✅ real reachability check (DNS + lightweight HTTP), not just interface state
+  Future<bool> _hasInternet({
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    final conn = await Connectivity().checkConnectivity();
+    if (conn == ConnectivityResult.none) return false;
+
+    try {
+      final lookup = await InternetAddress.lookup(
+        'example.com',
+      ).timeout(timeout);
+      if (lookup.isEmpty || lookup.first.rawAddress.isEmpty) return false;
+    } catch (_) {
+      return false;
+    }
+
+    try {
+      final resp = await http
+          .get(Uri.parse('https://www.google.com/generate_204'))
+          .timeout(timeout);
+      return resp.statusCode == 204;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _triggerSOS() async {
+    final sos = SOSMessage(
+      id: const Uuid().v4(),
+      src: myId,
+      ttl: 6,
+      body: "🚨 SOS at ${DateTime.now().toIso8601String()}",
+      ack: false,
+    );
+
+    // Always set pending so any NEW peer gets it instantly upon connect
+    _pendingJson = jsonEncode(sos.toJson());
+
+    // ✅ upload if truly online, else fallback to mesh
+    bool uploaded = false;
+    if (await _hasInternet()) {
+      uploaded = await _uploadSOS(sos);
+    }
+
+    if (uploaded) {
+      debugPrint("[$myId] 📡 SOS uploaded directly: ${sos.id}");
+      _forwardPendingToAll(); // still fan-out for local awareness
+    } else {
+      debugPrint(
+        "[$myId] 📡 Upload failed or no internet — falling back to mesh.",
+      );
+      _forwardPendingToAll(); // current peers
+      await _startAdvertisingTemporary(sos); // accept new peers for 20s
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("SOS Relay (Nearby mesh)")),
+      body: Center(
+        child: ElevatedButton(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.red,
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 20),
+          ),
+          onPressed: _triggerSOS,
+          child: const Text("🚨 Trigger SOS"),
+        ),
+      ),
+    );
+  }
+}
